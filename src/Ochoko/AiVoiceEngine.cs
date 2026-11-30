@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -67,17 +68,17 @@ public sealed class AiVoiceEngine : IVoiceEngine, IDisposable
     private void SetState(EngineState state) => Volatile.Write(ref _state, (int)state);
 
     public Task<byte[]> SynthesizeAsync(SynthesisRequest request, CancellationToken ct) =>
-        RunAsync(budget => Synthesize(request, budget), _config.BusyWait, _config.OperationTimeout, ct);
+        RunAsync((budget, waited) => Synthesize(request, budget, waited), _config.BusyWait, _config.OperationTimeout, ct);
 
     public Task<PresetListing> ListPresetsAsync(CancellationToken ct) =>
-        RunAsync(budget => ListPresets(budget), _config.BusyWait, _config.OperationTimeout, ct);
+        RunAsync((budget, _) => ListPresets(budget), _config.BusyWait, _config.OperationTimeout, ct);
 
     /// <summary>起動直後と、つながっていないときの再接続。失敗は状態に反映するだけで投げない。</summary>
     public async Task WarmUpAsync(CancellationToken ct)
     {
         try
         {
-            await RunAsync(budget => { EnsureConnected(budget); return true; }, TimeSpan.Zero, _config.WarmupTimeout, ct).ConfigureAwait(false);
+            await RunAsync((budget, _) => { EnsureConnected(budget); return true; }, TimeSpan.Zero, _config.WarmupTimeout, ct).ConfigureAwait(false);
         }
         catch (Exception e) when (e is EngineException || e is EngineBusyException)
         {
@@ -95,8 +96,10 @@ public sealed class AiVoiceEngine : IVoiceEngine, IDisposable
         }
     }
 
-    private async Task<T> RunAsync<T>(Func<TimeSpan, T> work, TimeSpan busyWait, TimeSpan timeout, CancellationToken ct)
+    // work には予算と、エンジンが空くのを待った時間を渡す
+    private async Task<T> RunAsync<T>(Func<TimeSpan, TimeSpan, T> work, TimeSpan busyWait, TimeSpan timeout, CancellationToken ct)
     {
+        var waiting = Stopwatch.StartNew();
         if (!await _gate.WaitAsync(busyWait, ct).ConfigureAwait(false))
         {
             throw new EngineBusyException();
@@ -117,7 +120,7 @@ public sealed class AiVoiceEngine : IVoiceEngine, IDisposable
                 Exception? error = null;
                 try
                 {
-                    result = work(timeout);
+                    result = work(timeout, waiting.Elapsed);
                 }
                 catch (EngineException e)
                 {
@@ -317,9 +320,11 @@ public sealed class AiVoiceEngine : IVoiceEngine, IDisposable
     private static List<string> Strings(object? values) =>
         values is IEnumerable e ? e.Cast<object>().Select(o => o.ToString() ?? "").ToList() : new List<string>();
 
-    private byte[] Synthesize(SynthesisRequest r, TimeSpan budget)
+    private byte[] Synthesize(SynthesisRequest r, TimeSpan budget, TimeSpan waited)
     {
+        var timing = new SynthesisTiming(waited, r.Text.Length);
         dynamic tts = EnsureConnected(budget);
+        timing.Lap("connect");
 
         var names = Strings((object?)tts.VoicePresetNames);
         if (!names.Contains(r.Preset))
@@ -332,15 +337,18 @@ public sealed class AiVoiceEngine : IVoiceEngine, IDisposable
         if (!names.Contains(working))
         {
             tts.AddVoicePreset(json);
+            timing.PresetWrite = "add";
         }
         else if (!_writtenPresets.TryGetValue(working, out var last) || last != json)
         {
             tts.SetVoicePreset(json);
+            timing.PresetWrite = "set";
         }
 
         _writtenPresets[working] = json;
 
         tts.CurrentVoicePresetName = working;
+        timing.Lap("preset");
 
         Directory.CreateDirectory(_config.TmpDir);
         var path = Path.Combine(_config.TmpDir, Guid.NewGuid().ToString("N") + ".wav");
@@ -348,13 +356,21 @@ public sealed class AiVoiceEngine : IVoiceEngine, IDisposable
         {
             tts.MasterControl = BuildMaster(r);
             tts.Text = r.Text;
+            timing.Lap("input");
             tts.SaveAudioToFile(path);
+            timing.Lap("save");
             WaitStatus((object)tts, s => s != StatusBusy, DateTime.UtcNow + SaveWait, null);
-            return ReadWhenReady(path);
+            timing.Lap("wait");
+            var wav = ReadWhenReady(path);
+            timing.Lap("read");
+            timing.Wav = wav;
+            return wav;
         }
         finally
         {
             RestoreMaster((object)tts);
+            timing.Lap("restore");
+            _log.Info(timing.ToString());
             try
             {
                 File.Delete(path);
